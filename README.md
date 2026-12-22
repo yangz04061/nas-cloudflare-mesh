@@ -1,36 +1,25 @@
 # nas-cloudflare-mesh
 
-在群晖 DSM 上用 Docker 部署 Cloudflare Mesh 节点（原 WARP Connector），让家庭局域网设备把它当作网关，经 Cloudflare Zero Trust 出网。
+在群晖 DS225+ 的 Virtual Machine Manager 中运行一台 Ubuntu Server 24.04 虚拟机，安装 Cloudflare Mesh 节点（原 WARP Connector），让家庭局域网设备把它当作网关，经 Cloudflare Zero Trust 出网。
 
 ## 文件
 
 | 文件 | 说明 |
 |---|---|
-| [`DEPLOY_CLOUDFLARE_MESH_DSM.md`](DEPLOY_CLOUDFLARE_MESH_DSM.md) | 完整部署说明，可直接交给 NAS 上的 AI 助手逐步执行 |
-| `compose.yaml` | 容器定义（macvlan，局域网 IP `192.168.50.250`） |
-| `S99tun-for-mesh.sh` | DSM 开机加载 tun 模块的脚本 |
-| `.env.example` | 节点令牌模板，复制为 `.env` 后填写（`.env` 不会被提交） |
+| [`DEPLOY_CLOUDFLARE_MESH_DSM.md`](DEPLOY_CLOUDFLARE_MESH_DSM.md) | 完整部署说明：A 部分用户在 DSM 中操作，B 部分交给 AI 助手在虚拟机中执行，C 部分用户收尾 |
 
-## 在 NAS 上拉取
+直接把这个链接发给执行部署的 AI：
 
-```sh
-sudo mkdir -p /volume1/docker
-cd /volume1/docker
-sudo git clone https://github.com/yangz04061/nas-cloudflare-mesh.git cloudflare-mesh
+```
+https://raw.githubusercontent.com/yangz04061/nas-cloudflare-mesh/main/DEPLOY_CLOUDFLARE_MESH_DSM.md
 ```
 
-没有 git 时：
+## 为什么不用 Docker
 
-```sh
-sudo mkdir -p /volume1/docker/cloudflare-mesh && cd /volume1/docker/cloudflare-mesh
-for f in DEPLOY_CLOUDFLARE_MESH_DSM.md compose.yaml S99tun-for-mesh.sh .env.example; do
-  sudo curl -fsSLO "https://raw.githubusercontent.com/yangz04061/nas-cloudflare-mesh/main/$f"
-done
-```
-
-然后按 `DEPLOY_CLOUDFLARE_MESH_DSM.md` 执行。
+Mesh 客户端依赖内核的 nf_tables。群晖 DSM 内核没有编译 nf_tables，Docker 容器共用宿主机内核，所以 `cloudflare/mesh` 容器在 DSM 上无法运行。早期的 Docker 版本见提交历史。
 
 ## 注意
 
-- 节点令牌只放在 NAS 本地的 `.env` 中，不要提交到仓库。
-- 默认参数按华硕路由器默认网段 `192.168.50.0/24` 编写，其他网段需要修改 `compose.yaml` 和部署说明中的 IP。
+- 节点令牌只在虚拟机上使用，不要提交到仓库。
+- 默认参数按华硕路由器默认网段 `192.168.50.0/24` 编写，其他网段需要修改部署说明中的 IP。
+- 群晖本身要设为固定 IP、网关指向路由器，否则改了路由器 DHCP 网关后会影响远程访问 NAS。

@@ -1,282 +1,236 @@
-# 部署任务：在群晖 DSM 上部署 Cloudflare Mesh 节点，作为家庭局域网的出网网关
+# 部署任务：在群晖 DS225+ 的 Ubuntu 虚拟机中部署 Cloudflare Mesh 节点，作为家庭局域网的出网网关
 
-> 本文档写给在这台群晖 NAS 上执行命令的 AI 助手。请严格按顺序执行，每一步完成后检查"通过条件"，不满足就按"失败处理"停下来向用户报告，不要自行发挥。
+> 本文档写给执行命令的 AI 助手。**A 部分由用户在 DSM 网页界面完成**，**B 部分由 AI 在 Mesh 虚拟机里执行**，**C 部分由用户完成**。请严格按顺序执行，每一步检查"通过条件"，不满足就按"失败处理"停下来向用户报告，不要自行发挥。
 
-## 0. 目标与架构
+## 0. 背景与架构
 
-在 NAS 上用 Docker 运行官方镜像 `cloudflare/mesh:latest`，容器通过 **macvlan** 在局域网里拥有独立 IP（默认 `192.168.50.250`）。局域网设备把默认网关设为这个 IP 后，外网流量经 Cloudflare Zero Trust 出去。
+- 之前的方案（在 DSM 的 Docker 里跑 `cloudflare/mesh` 容器）**已放弃**：Mesh 需要内核支持 nf_tables，DSM 内核没有，容器共用宿主机内核，无法绕过。
+- 新方案：在群晖 Virtual Machine Manager（VMM）里运行一台**专用**的 Ubuntu Server 24.04 虚拟机，安装官方 `cloudflare-mesh` 软件包。虚拟机通过 VMM 默认的桥接网络在局域网里拥有固定 IP `192.168.50.250`。
 
 ```
-局域网设备 --(网关=MESH_IP)--> NAS 上的 cloudflare-mesh 容器 (macvlan) --MASQUE 隧道--> Cloudflare --> Internet
+局域网设备 --(网关=192.168.50.250)--> Mesh 虚拟机 --MASQUE 隧道--> Cloudflare --> Internet
 ```
 
-参考：官方容器部署文档 https://developers.cloudflare.com/mesh/guides/run-mesh-in-containers/
-
-本说明及配套文件（`compose.yaml`、`S99tun-for-mesh.sh`、`.env.example`）位于 https://github.com/yangz04061/nas-cloudflare-mesh 。如果用户已把仓库克隆到 `/volume1/docker/cloudflare-mesh`，第 5、7 步中的文件已存在，核对内容一致后直接使用即可。
+官方参考：
+- 安装与要求：https://developers.cloudflare.com/mesh/get-started/
+- 路由与 Split Tunnels：https://developers.cloudflare.com/mesh/features/routes/
 
 ## 1. 参数
 
-| 变量 | 默认值 | 说明 |
+| 变量 | 值 | 说明 |
 |---|---|---|
-| `LAN_SUBNET` | `192.168.50.0/24` | 华硕 RT-AX86U 默认网段，第 3 步会自动核对 |
-| `LAN_GATEWAY` | `192.168.50.1` | 路由器 IP |
-| `MESH_IP` | `192.168.50.250` | 容器的局域网 IP，必须在路由器 DHCP 地址池之外 |
-| `TEST_IP` | `192.168.50.251` | 端到端测试用的临时容器 IP，同样必须在地址池之外 |
-| `PARENT_IF` | 自动检测 | NAS 连接局域网的网口，常见为 `eth0` / `ovs_eth0` / `bond0` |
-| `PROJECT_DIR` | `/volume1/docker/cloudflare-mesh` | 项目目录 |
-| `DOCKER_NET` | `mesh_lan` | macvlan 网络名 |
+| `LAN_SUBNET` | `192.168.50.0/24` | 华硕 RT-AX86U 默认网段 |
+| `LAN_GATEWAY` | `192.168.50.1` | 路由器 |
+| `MESH_IP` | `192.168.50.250` | Mesh 虚拟机的固定 IP，必须在 DHCP 地址池之外 |
+| `NAS_IP` | 用户提供 | 群晖自身 IP，必须是固定 IP，网关为 `192.168.50.1` |
 
-如果检测到的网段不是 `192.168.50.0/24`，**停止并询问用户** `MESH_IP`、`TEST_IP` 应该用哪两个地址，不要自己猜。
+如果用户的网段不是 `192.168.50.0/24`，停下来询问用户使用哪个地址，不要自己猜。
 
 ## 2. 执行规则（必须遵守）
 
-1. 所有 docker 命令用 `sudo` 执行。
-2. **节点令牌（MESH_NODE_TOKEN）是机密**：不要在输出、日志、报告里打印它；只写入 `PROJECT_DIR/.env`，权限 `600`。
-3. 不要修改：DSM 自身的网络配置、防火墙、其他已有容器/网络/卷、路由器。
-4. 不要执行 `docker system prune`、`docker volume prune`、`docker network prune`，不要重启 NAS，除非用户明确同意。
-5. 每一步都要能重复执行（先检查是否已存在，存在就跳过）。
-6. **注意 macvlan 的特性**：NAS 宿主机本身无法直接 ping 或访问 `MESH_IP`，这是正常现象，不是故障。测试必须用同一 macvlan 网络上的另一个容器进行（第 8 步）。
-7. 遇到"失败处理"中描述的情况，停下并按第 11 节格式报告。
+1. **节点令牌（MESH_NODE_TOKEN）是机密**：不要在输出、日志、报告里打印；执行注册命令时在命令前加一个空格，避免写入 shell 历史。
+2. 不要修改：DSM 的网络和防火墙、群晖上其他虚拟机和容器、路由器设置。
+3. 不要重启 NAS；重启 Mesh 虚拟机前先征得用户同意。
+4. **不要修改 Mesh 虚拟机的网络配置（netplan）**，除非用户明确同意并且用户此时能通过 VMM 控制台登录虚拟机。改错会导致 SSH 断开、需要人工救援。
+5. 每一步都要能重复执行（已完成就跳过）。
+6. 遇到"失败处理"中描述的情况，停下并按第 9 节格式报告。
 
-## 3. 环境检查
+---
+
+## A 部分：用户在 DSM 中完成（AI 只核对，不执行）
+
+AI 开始 B 部分之前，向用户逐项确认以下内容已完成：
+
+### A1. 群晖自身改为固定 IP（避免以后远程连不上 NAS）
+DSM → **控制面板 → 网络 → 网络界面** → 选中网口 → **编辑** → **手动设置网络配置**：
+- IP：群晖当前 IP（例如 `192.168.50.x`）
+- 子网掩码：`255.255.255.0`
+- 网关：`192.168.50.1`
+- DNS：`192.168.50.1`
+
+如果 NAS 装了 VMM，网口名可能显示为 `ovs_eth0`，照样修改即可。**建议在家里的局域网操作**，改错时还能就近恢复。
+
+### A2. 路由器 DHCP 地址池
+华硕后台 → **内部网络（LAN） → DHCP 服务器**：地址池改为 `192.168.50.10` ~ `192.168.50.200`，保证 `.250` 不会被分配给别的设备。**默认网关和 DNS 两项此时保持为空。**
+
+### A3. 在 VMM 中新建 Mesh 专用虚拟机
+DS225+（J4125 四核、当前共 10 GB 内存）资源足够再跑一台小虚拟机。**不要复用已有的 Ubuntu 虚拟机**：Mesh 节点会把这台虚拟机自身的流量也导入 Cloudflare 隧道，会影响上面已有的服务（尤其是从外网访问的服务）。
+
+1. 下载 Ubuntu Server 24.04 LTS ISO，上传到 NAS。
+2. VMM → **虚拟机 → 新增 → 创建 Linux**：
+   - 名称：`cf-mesh`
+   - CPU：**3 个**（官方最低要求 3 vCPU；VMM 允许与其他虚拟机共享物理核）
+   - 内存：**2 GB**
+   - 硬盘：**16 GB**
+   - 网络：**Default VM Network**（桥接到局域网）
+   - 开机 ISO：选择 Ubuntu Server ISO
+3. 安装 Ubuntu 时：
+   - **网络配置**：编辑网卡 → IPv4 → **Manual（手动）**
+     - Subnet `192.168.50.0/24`，Address `192.168.50.250`，Gateway `192.168.50.1`，Name servers `1.1.1.1,223.5.5.5`
+   - 镜像地址可改为 `https://mirrors.tuna.tsinghua.edu.cn/ubuntu/` 加快速度
+   - 勾选 **Install OpenSSH server**
+   - 主机名：`cf-mesh`
+4. 安装完成后，在 VMM 中设置该虚拟机 **自动启动**（虚拟机 → 编辑 → 其他 → 自动启动：是）。
+
+### A4. Cloudflare 后台创建节点
+https://dash.cloudflare.com/?to=/:account/mesh → **Add participant → Add node** → 名称 `home-nas` → **Create node** → 选择 **Linux** → 复制安装说明中的令牌备用（不要贴到公开的地方）。如果之前已经为 Docker 方案创建过节点，可以直接沿用那个节点的令牌。
+
+---
+
+## B 部分：AI 在 Mesh 虚拟机中执行
+
+AI 通过 SSH 登录 Mesh 虚拟机执行：`ssh <用户名>@192.168.50.250`（用户名、密码或密钥向用户索取）。
+
+### B1. 环境检查
 
 ```sh
-uname -m; uname -r; nproc; free -m
-cat /etc.defaults/VERSION 2>/dev/null | grep -E 'productversion|buildnumber'
-sudo docker --version
-sudo docker compose version 2>/dev/null || sudo docker-compose version
-ip -4 route show default
+. /etc/os-release; echo "$PRETTY_NAME $VERSION_CODENAME"
+uname -m; uname -r; nproc; free -m; df -h /
 ip -br -4 addr
-ls -l /dev/net/tun 2>&1
-ls /lib/modules 2>/dev/null | grep -E '^tun\.ko|nf_tables|nft_' 
-```
-
-**确定 `PARENT_IF`**：取 `ip -4 route show default` 输出中 `dev` 后面的网口名，并确认该网口的 IPv4 地址落在 `LAN_SUBNET` 内。
-
-**通过条件**
-- `uname -m` 为 `x86_64` 或 `aarch64`（镜像只提供 amd64 / arm64）。
-- 有可用的 compose 命令（`docker compose` 或 `docker-compose`，后文记为 `$COMPOSE`）。
-- `PARENT_IF` 已确定，且网段与 `LAN_SUBNET` 一致。
-
-**需要提醒用户但不阻塞**
-- `nproc` < 3 或内存 < 1024 MB：低于官方最低要求，可能吞吐很低或不稳定。
-- 没看到 `nf_tables` 相关模块：可能内核内置，也可能不支持，以第 7 步容器日志为准。
-
-**失败处理**：架构不支持、没有 Docker → 停止报告。
-
-## 4. 检查 IP 是否空闲
-
-```sh
-ping -c 2 -W 1 192.168.50.250; ping -c 2 -W 1 192.168.50.251
-ip neigh show | grep -E '192\.168\.50\.(250|251) '
-```
-
-**通过条件**：两个 IP 都 ping 不通，且 ARP 表中没有可达（REACHABLE/STALE 带 MAC）的记录。
-
-**失败处理**：任一 IP 已被占用 → 停止，请用户换 IP 或在路由器上释放。
-
-**向用户确认一次**：路由器（华硕后台 → 内部网络 LAN → DHCP 服务器）的地址池结束地址是否已改为小于 250（建议 `192.168.50.10`–`192.168.50.200`）。用户确认前不要进入第 7 步。
-
-## 5. tun 设备（含开机自动加载）
-
-```sh
-if [ ! -c /dev/net/tun ]; then
-  sudo mkdir -p /dev/net
-  sudo insmod /lib/modules/tun.ko
-fi
-ls -l /dev/net/tun
-```
-
-持久化（DSM 开机会执行 `/usr/local/etc/rc.d/` 下的 `.sh` 脚本）：
-
-```sh
-sudo tee /usr/local/etc/rc.d/S99tun-for-mesh.sh >/dev/null <<'EOF'
-#!/bin/sh
-case "$1" in
-  start|"")
-    [ -c /dev/net/tun ] || { mkdir -p /dev/net; insmod /lib/modules/tun.ko; }
-    ;;
-esac
-exit 0
-EOF
-sudo chmod 755 /usr/local/etc/rc.d/S99tun-for-mesh.sh
-```
-
-**通过条件**：`/dev/net/tun` 是字符设备（`ls -l` 输出以 `c` 开头）。
-
-**失败处理**：`insmod` 报错且 `/dev/net/tun` 不存在 → 停止报告完整错误。
-
-**在报告中提醒用户**：如果重启后 tun 没有自动加载，改用 DSM「控制面板 → 任务计划 → 新增 → 触发的任务 → 用户定义的脚本」（用户 root，事件"开机"），内容为上面 `start` 分支里的那一行。
-
-## 6. 准备目录、令牌和 macvlan 网络
-
-### 6.1 目录与令牌
-
-```sh
-sudo mkdir -p /volume1/docker/cloudflare-mesh/data
-cd /volume1/docker/cloudflare-mesh
-```
-
-- 如果 `.env` 已存在且包含 `MESH_NODE_TOKEN=` 且值非空 → 跳过。
-- 否则向用户索取节点令牌（用户在 Cloudflare 后台 https://dash.cloudflare.com/?to=/:account/mesh → Add participant → Add node → Docker Compose 中复制）。拿到后：
-
-```sh
-umask 077
-printf 'MESH_NODE_TOKEN=%s\n' "<用户提供的令牌>" | sudo tee /volume1/docker/cloudflare-mesh/.env >/dev/null
-sudo chmod 600 /volume1/docker/cloudflare-mesh/.env
-```
-
-不要回显令牌内容。
-
-### 6.2 macvlan 网络
-
-```sh
-if ! sudo docker network inspect mesh_lan >/dev/null 2>&1; then
-  sudo docker network create -d macvlan \
-    --subnet=192.168.50.0/24 \
-    --gateway=192.168.50.1 \
-    --ip-range=192.168.50.248/29 \
-    -o parent=<PARENT_IF> \
-    mesh_lan
-fi
-sudo docker network inspect mesh_lan --format '{{.Driver}} {{json .IPAM.Config}} {{json .Options}}'
-```
-
-`--ip-range=192.168.50.248/29` 覆盖 .248–.255，容器只会使用显式指定的 `.250`、`.251`。
-
-**通过条件**：Driver 为 `macvlan`，parent 为检测到的 `PARENT_IF`。
-
-**失败处理**：已存在同名网络但参数不同 → 停止报告，不要删除重建。
-
-## 7. 部署容器
-
-写入 `/volume1/docker/cloudflare-mesh/compose.yaml`（已存在且内容相同则跳过）：
-
-```yaml
-services:
-  cloudflare-mesh:
-    image: cloudflare/mesh:latest
-    container_name: cloudflare-mesh
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    devices:
-      - /dev/net/tun:/dev/net/tun
-    environment:
-      MESH_NODE_TOKEN: ${MESH_NODE_TOKEN}
-      SRCNAT_ENABLED: "true"
-    sysctls:
-      net.ipv4.ip_forward: "1"
-    volumes:
-      - /volume1/docker/cloudflare-mesh/data:/var/lib/cloudflare-warp
-    networks:
-      mesh_lan:
-        ipv4_address: 192.168.50.250
-    restart: unless-stopped
-
-networks:
-  mesh_lan:
-    external: true
-```
-
-启动并等待连接（最多 180 秒）：
-
-```sh
-cd /volume1/docker/cloudflare-mesh
-sudo $COMPOSE pull
-sudo $COMPOSE up -d
-for i in $(seq 1 36); do
-  s=$(sudo docker exec cloudflare-mesh warp-cli status 2>&1)
-  echo "$s" | grep -q 'Connected' && { echo "$s"; break; }
-  sleep 5
-done
-sudo docker exec cloudflare-mesh warp-cli status
-sudo docker logs --tail 80 cloudflare-mesh 2>&1 | grep -viE 'token'
-```
-
-**通过条件**：`warp-cli status` 输出包含 `Connected`。
-
-**失败处理**（停止并报告日志，日志中如出现令牌要先打码）
-- `pull` 失败（国内访问 Docker Hub 受限）→ 请用户在 Container Manager → 注册表 → 设置 中配置镜像加速，或提供可用的代理。
-- 日志含 `nftables` / `nf_tables` / `Operation not supported` / `Protocol not supported` → 该 DSM 内核缺少 nftables 支持，此方案在宿主机 Docker 上不可行；建议用户改用 Virtual Machine Manager 中的 Debian 12 虚拟机部署。
-- 日志含 `tun` / `/dev/net/tun` 相关错误 → 回到第 5 步检查。
-- 一直 `Connecting` → 可能是令牌错误、设备配置文件不是 MASQUE、或 Gateway proxy 未开启，报告给用户检查 Cloudflare 后台。
-
-## 8. 暂停：用户需要在 Cloudflare 后台完成的设置
-
-节点 `Connected` 后，**停下来请用户完成以下设置，并在用户回复"已完成"后再继续第 9 步**：
-
-1. **Networking → Mesh → 该节点 → Routes**：添加 CIDR 路由 `192.168.50.0/24`（让外网回程流量回到本节点）。
-2. **Team & Resources → Devices → Device profiles → Mesh 节点使用的配置文件**：
-   - Split Tunnels 从 **Include** 改为 **Exclude** 模式（除排除项外全部走 Cloudflare）。
-   - 删除 `100.64.0.0/10`，改加 `100.64.0.0/11` 和 `100.112.0.0/12`（Mesh 使用 `100.96.0.0/12`，不能被排除）。
-   - 保留 `192.168.0.0/16` 等私网排除项。
-   - 隧道协议保持 **MASQUE**。
-3. 确认 Gateway 的 TCP / UDP 代理已开启（Mesh 向导默认会开）。
-
-设置生效后重连一次节点：
-
-```sh
-sudo docker exec cloudflare-mesh warp-cli disconnect; sleep 3
-sudo docker exec cloudflare-mesh warp-cli connect; sleep 10
-sudo docker exec cloudflare-mesh warp-cli status
-```
-
-## 9. 端到端测试（模拟一台以 MESH_IP 为网关的局域网设备）
-
-```sh
-sudo docker run --rm --network mesh_lan --ip 192.168.50.251 --cap-add NET_ADMIN \
-  --dns 1.1.1.1 alpine:3 sh -c '
-    ip route replace default via 192.168.50.250
-    echo "== trace =="; wget -qO- -T 15 https://www.cloudflare.com/cdn-cgi/trace
-    echo "== google =="; wget -qS -O /dev/null -T 15 https://www.google.com/generate_204 2>&1 | head -1
-  '
-```
-
-另外取一次不走 Mesh 的对照结果（NAS 宿主机直接出网）：
-
-```sh
-curl -s -m 15 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc)='
+ip -4 route show default
+cat /etc/netplan/*.yaml 2>/dev/null | grep -nE 'dhcp4|addresses|via|nameservers' 
+sudo nft list tables >/dev/null 2>&1 && echo "nft OK" || sudo modprobe nf_tables && echo "nft module OK"
 ```
 
 **通过条件**
-- 测试容器的 trace 中 `ip=` 与对照结果不同，且 `loc=` 不是 `CN`。
-- google 请求返回 `HTTP/1.1 204` 或 `HTTP/2 204`。
+- 系统为 Ubuntu 24.04（`noble`），架构 `x86_64`。
+- 网卡 IPv4 为 `192.168.50.250/24`，默认路由 `via 192.168.50.1`。
+- netplan 中**不是** `dhcp4: true`。
+- nft 检查输出 `nft OK` 或 `nft module OK`。
+
+**需要提醒但不阻塞**：`nproc` < 3 或内存 < 1900 MB。
 
 **失败处理**
-- 超时、无输出 → 多半是第 8 步的 Routes 或 Split Tunnels 未生效；报告并请用户核对。
-- `ip=` 与对照相同 → 流量没有进隧道，Split Tunnels 仍是 Include 模式或未生效。
-- `alpine` 拉取失败 → 同第 7 步的镜像加速问题。
+- 网卡是 DHCP 地址或不是 `.250` → 停止，请用户在 VMM 控制台里按 A3 第 3 步的参数改为固定 IP（或用户明确授权后由 AI 修改 netplan，见规则 4）。
+- 默认网关不是 `192.168.50.1` → 停止报告。
 
-## 10. 交给用户的收尾步骤（AI 不执行，只在报告中列出）
-
-1. **先单机测试**：在一台电脑上手动设置 IP `192.168.50.20`、掩码 `255.255.255.0`、网关 `192.168.50.250`、DNS `1.1.1.1`，访问 https://www.cloudflare.com/cdn-cgi/trace 确认 `loc` 不是 CN。
-2. **全家启用**：华硕后台 → 内部网络 LAN → DHCP 服务器 → 默认网关填 `192.168.50.250`，DNS 服务器填 `1.1.1.1`；设备重新连接 WiFi 后生效。
-3. **回退**：把上一步的默认网关和 DNS 清空即可恢复。NAS 关机或容器停止时全家会断网，请知悉。
-4. 已安装 Cloudflare One 客户端的手机/电脑，在家时建议关闭客户端，避免双重隧道。
-
-## 11. 完成后的报告格式
-
-```
-结果：成功 / 失败（停在第 N 步）
-环境：DSM 版本、CPU 架构、核数、内存、PARENT_IF、LAN 网段
-tun：是否可用，持久化方式
-macvlan：网络名、parent、MESH_IP
-容器：warp-cli status 输出
-端到端测试：Mesh 出口 ip/loc，对照 ip/loc，google 204 是否成功
-警告：（资源不足、nftables 疑问、重启后需验证 tun 等）
-需要用户做的事：（第 8 节 / 第 10 节中尚未完成的项）
-错误详情：（失败时附关键日志，令牌打码）
-```
-
-## 12. 卸载（仅在用户要求时执行）
+### B2. 安装 cloudflare-mesh
 
 ```sh
-cd /volume1/docker/cloudflare-mesh && sudo $COMPOSE down
-sudo docker network rm mesh_lan
-sudo rm -f /usr/local/etc/rc.d/S99tun-for-mesh.sh
-# data/ 与 .env 保留；用户明确要求时才删除：
-# sudo rm -rf /volume1/docker/cloudflare-mesh
+if ! command -v warp-cli >/dev/null; then
+  curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+  echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(. /etc/os-release && echo $VERSION_CODENAME) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+  sudo apt-get update -qq && sudo apt-get install -y -qq cloudflare-mesh
+fi
+warp-cli --version
 ```
 
-卸载前提醒用户：如果路由器 DHCP 的默认网关已指向 `192.168.50.250`，必须先在路由器上改回，否则全家断网。
+**通过条件**：`warp-cli --version` 有版本号输出。
+
+**失败处理**：访问 `pkg.cloudflareclient.com` 超时或失败 → 停止报告，请用户提供可用的网络代理。
+
+### B3. 开启 IP 转发（持久化）
+
+```sh
+printf 'net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\nnet.ipv6.conf.all.accept_ra = 2\n' | sudo tee /etc/sysctl.d/99-zzz-cloudflare-warp-connector.conf
+sudo sysctl --system >/dev/null
+sysctl net.ipv4.ip_forward
+```
+
+**通过条件**：输出 `net.ipv4.ip_forward = 1`。
+
+### B4. 注册节点并连接
+
+如果 `sudo warp-cli status` 已显示 `Connected`，并且 `sudo warp-cli registration show` 显示已注册为 connector，跳过本步。
+
+否则向用户索取节点令牌，然后执行（命令前有一个空格）：
+
+```sh
+ sudo warp-cli --accept-tos connector new '<用户提供的令牌>'
+sudo warp-cli --accept-tos connect
+for i in $(seq 1 36); do sudo warp-cli status | grep -q Connected && break; sleep 5; done
+sudo warp-cli status
+```
+
+**通过条件**：`warp-cli status` 输出包含 `Connected`，Cloudflare 后台该节点显示 **Online**。
+
+**失败处理**：一直 `Connecting` → 查看 `sudo journalctl -u warp-svc --no-pager -n 80`（令牌打码），报告给用户；常见原因是令牌错误、设备配置文件不是 MASQUE、未开启 Gateway 代理。
+
+### B5. 暂停：用户在 Cloudflare 后台修改设置
+
+节点 Connected 后，**停下来请用户完成以下设置，用户回复"已完成"后再继续**：
+
+1. **Team & Resources → Devices → Device profiles**，找到 Mesh 节点使用的配置文件（向导创建的那一个，匹配条件为 `warp_connector@<团队名>.cloudflareaccess.com`）。**不要改手机和电脑使用的默认配置文件。**
+2. 该配置文件的 **Split Tunnels** 改为 **Exclude** 模式（除排除项外全部走 Cloudflare）。
+3. 排除列表调整：
+   - **删除** `100.64.0.0/10`
+   - **添加** `100.80.0.0/12` 和 `100.112.0.0/12`
+   - 原因：`100.64.0.0/12`（Cloudflare 源地址）和 `100.96.0.0/12`（Mesh IP）必须走隧道，不能被排除。
+   - **保留** `192.168.0.0/16`、`10.0.0.0/8`、`172.16.0.0/12` 等私网排除项。
+4. 隧道协议保持 **MASQUE**。
+5. **Traffic controls → Traffic settings → Proxy and inspection**：确认已开启代理，并勾选 **TCP** 和 **UDP**。
+6. **暂时不要**给节点添加任何 Routes（B7 测试失败时才需要）。
+
+设置生效后重连：
+
+```sh
+sudo warp-cli disconnect; sleep 3; sudo warp-cli connect; sleep 10; sudo warp-cli status
+```
+
+### B6. 测试虚拟机自身出口
+
+```sh
+curl -s -m 15 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|warp|gateway)='
+curl -s -o /dev/null -w '%{http_code}\n' -m 15 https://www.google.com/generate_204
+```
+
+**通过条件**：`loc` 不是 `CN`，`warp=on` 或 `gateway=on`，google 返回 `204`。
+
+**失败处理**：`loc=CN` 或 `warp=off` → Split Tunnels 仍是 Include 模式或修改未生效，请用户核对 B5。
+
+### B7. 测试局域网设备经由虚拟机出网（需要用户配合）
+
+请用户找一台电脑，**临时**手动设置网络：IP `192.168.50.20`、掩码 `255.255.255.0`、网关 `192.168.50.250`、DNS `1.1.1.1`，然后用浏览器打开 https://www.cloudflare.com/cdn-cgi/trace 。同时 AI 在虚拟机上观察转发：
+
+```sh
+sudo timeout 20 tcpdump -ni any host 192.168.50.20 -c 30 2>/dev/null | tail -n 30
+```
+
+- **成功**：页面显示 `loc` 不是 `CN`，能打开 Google → 进入 C 部分。
+- **失败（页面打不开）**：按顺序尝试下面两个办法，每做一个就请用户在测试电脑上重试：
+  1. 请用户在 Cloudflare 后台 **Networking → Mesh → home-nas → Routes → Add route** 添加 `192.168.50.0/24`，让回程流量回到本节点。
+  2. 若仍失败，在虚拟机上把局域网流量做源地址转换后再进隧道（`CloudflareWARP` 为 Mesh 创建的网卡名，先用 `ip -br link` 确认）：
+     ```sh
+     sudo nft add table ip lan_nat
+     sudo nft 'add chain ip lan_nat post { type nat hook postrouting priority srcnat; }'
+     sudo nft add rule ip lan_nat post ip saddr 192.168.50.0/24 oifname "CloudflareWARP" masquerade
+     ```
+     如果这样能通，向用户报告并说明该规则重启后会丢失，需要另做持久化（不要自行修改系统 nftables 配置文件）。
+- 测试结束后提醒用户把测试电脑改回自动获取 IP。
+
+---
+
+## C 部分：用户完成（AI 只在报告中列出）
+
+1. **全家启用**：华硕后台 → 内部网络（LAN） → DHCP 服务器 → **默认网关** 填 `192.168.50.250`，**DNS 服务器** 填 `1.1.1.1`，应用。设备重新连接 WiFi 后生效。
+2. **群晖不受影响**：群晖已在 A1 设为固定 IP，网关仍是路由器，远程访问 NAS 不受影响。
+3. **回退**：把 DHCP 服务器的默认网关和 DNS 清空并应用，然后重启路由器。
+4. **注意**：Mesh 虚拟机或 NAS 关机时，全家会断网；先回退再维护。
+5. 已安装 Cloudflare One 客户端的手机/电脑，在家时建议关闭客户端，避免双重隧道。
+
+## 8. 卸载（仅在用户要求时执行）
+
+先确认用户已完成 C3 回退，再在虚拟机中执行：
+
+```sh
+sudo warp-cli disconnect
+sudo warp-cli registration delete
+sudo apt-get remove -y cloudflare-mesh
+sudo rm -f /etc/sysctl.d/99-zzz-cloudflare-warp-connector.conf
+```
+
+然后由用户在 Cloudflare 后台删除节点，在 VMM 中删除虚拟机。
+
+## 9. 完成后的报告格式
+
+```
+结果：成功 / 失败（停在第 X 步）
+A 部分确认：A1 NAS 固定 IP / A2 DHCP 地址池 / A3 虚拟机 / A4 令牌（各自 是/否）
+虚拟机环境：系统版本、vCPU、内存、IP、默认网关、nft 检查结果
+Mesh：warp-cli 版本，warp-cli status 输出
+B6 虚拟机出口：ip / loc / warp / gateway，google 204 是否成功
+B7 局域网测试：成功/失败，是否添加了 Route，是否用了 NAT 规则
+警告：（资源不足、需持久化的规则等）
+需要用户做的事：（C 部分及未完成项）
+错误详情：（关键日志，令牌打码）
+```
